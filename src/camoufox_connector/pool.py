@@ -259,6 +259,11 @@ config = launch_options(
 # Filter out None values (workaround for camoufox bug)
 config = {{k: v for k, v in config.items() if v is not None}}
 
+# Bind the ws server to a FIXED port on all interfaces so the endpoint is reachable via a
+# published Docker port (macOS single mode; camoufox otherwise picks a random localhost port).
+config["port"] = {port}
+config["host"] = "0.0.0.0"
+
 # Launch the server (same as camoufox.server.launch_server but with filtered config)
 LAUNCH_SCRIPT = LOCAL_DATA / "launchServer.js"
 _nodejs = compute_driver_executable()[0]
@@ -266,8 +271,12 @@ nodejs = _nodejs[0] if isinstance(_nodejs, tuple) else _nodejs
 
 data = orjson.dumps(to_camel_case_dict(config))
 
+# camoufox's launchServer.js expects the Playwright driver package path as argv[2];
+# connector v1.1.0 omits it (RuntimeError: driver from undefined), so pass it explicitly.
+driver_package = str(Path(nodejs).parent / "package")
+
 process = subprocess.Popen(
-    [nodejs, str(LAUNCH_SCRIPT)],
+    [nodejs, str(LAUNCH_SCRIPT), driver_package],
     cwd=Path(nodejs).parent / "package",
     stdin=subprocess.PIPE,
     text=True,

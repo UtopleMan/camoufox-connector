@@ -15,6 +15,7 @@ import re
 from enum import Enum
 from pathlib import Path
 from typing import Optional
+from urllib.parse import unquote, urlparse
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -281,6 +282,15 @@ class Settings(BaseSettings):
         }
 
         if proxy:
-            kwargs["proxy"] = proxy
+            # camoufox's launch_options does Proxy(**proxy), so it needs a mapping, not a URL string.
+            parsed = urlparse(proxy)
+            host = parsed.hostname or ""
+            server = f"{parsed.scheme}://{host}:{parsed.port}" if parsed.port else f"{parsed.scheme}://{host}"
+            proxy_dict = {"server": server}
+            if parsed.username:
+                proxy_dict["username"] = unquote(parsed.username)
+            if parsed.password:
+                proxy_dict["password"] = unquote(parsed.password)
+            kwargs["proxy"] = proxy_dict
 
         return kwargs
