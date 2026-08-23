@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import secrets
 from enum import Enum
 from pathlib import Path
 from typing import Optional
@@ -135,6 +136,14 @@ class Settings(BaseSettings):
         "commas or newlines (or given as a JSON list in a config file). Each "
         "browser instance is assigned one proxy from the pool. Takes precedence "
         "over 'proxy' when both are set.",
+    )
+
+    proxy_session_rotation: bool = Field(
+        default=False,
+        description="Append a fresh random '-session-<id>' to the proxy username on every "
+        "browser (re)launch. For Bright Data and similar session-based gateways this mints a "
+        "new exit IP per launch, so a restarted (recycled) instance never reuses a rate-limited "
+        "IP and a pool spreads load across distinct IPs.",
     )
 
     # Priority / lease configuration (for the /acquire + /release API)
@@ -288,7 +297,12 @@ class Settings(BaseSettings):
             server = f"{parsed.scheme}://{host}:{parsed.port}" if parsed.port else f"{parsed.scheme}://{host}"
             proxy_dict = {"server": server}
             if parsed.username:
-                proxy_dict["username"] = unquote(parsed.username)
+                username = unquote(parsed.username)
+                if self.proxy_session_rotation:
+                    # A fresh session id per launch => a fresh exit IP (Bright Data-style gateways
+                    # pin an IP to the session in the username). Recycling then always lands a clean IP.
+                    username = f"{username}-session-{secrets.token_hex(6)}"
+                proxy_dict["username"] = username
             if parsed.password:
                 proxy_dict["password"] = unquote(parsed.password)
             kwargs["proxy"] = proxy_dict
