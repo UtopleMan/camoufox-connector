@@ -131,6 +131,14 @@ class BrowserPool:
     _watchdog_task: Optional[asyncio.Task] = None
     _restarting: set[int] = field(default_factory=set)
     _watchdog_interval: float = 5.0
+    # Per-instance relaunch backoff: camoufox occasionally exits 1 at launch, and an immediate retry hits
+    # the same failure. Back off exponentially and, after _max_relaunch_attempts, stop — a fresh browser
+    # almost always launches clean, so let the liveness probe restart the whole pod instead of storming
+    # the proxy with doomed relaunches.
+    _relaunch_failures: dict[int, int] = field(default_factory=dict)
+    _relaunch_backoff_until: dict[int, float] = field(default_factory=dict)
+    _max_relaunch_attempts: int = 3
+    _relaunch_backoff_cap: float = 30.0
 
     async def start(self) -> None:
         """Start all browser instances in the pool."""
@@ -183,21 +191,43 @@ class BrowserPool:
         """
         while self._running:
             await asyncio.sleep(self._watchdog_interval)
+            now = time.time()
             for instance in list(self.instances):
                 index = instance.index
                 if index in self._restarting:
                     continue
                 is_alive = instance.process is not None and instance.process.returncode is None
                 if is_alive and instance.is_healthy:
+                    self._relaunch_failures.pop(index, None)
+                    self._relaunch_backoff_until.pop(index, None)
                     continue
+                if now < self._relaunch_backoff_until.get(index, 0.0):
+                    continue
+                fails = self._relaunch_failures.get(index, 0)
+                if fails >= self._max_relaunch_attempts:
+                    continue
+
                 self._restarting.add(index)
-                logger.warning(f"Watchdog relaunching dead browser instance {index}")
+                logger.warning(f"Watchdog relaunching dead browser instance {index} (attempt {fails + 1})")
                 try:
-                    await self.restart_instance(index, rotate_proxy=True)
+                    ok = await self.restart_instance(index, rotate_proxy=True)
                 except Exception as e:
                     logger.error(f"Watchdog failed to relaunch instance {index}: {e}")
+                    ok = False
                 finally:
                     self._restarting.discard(index)
+
+                if ok:
+                    self._relaunch_failures.pop(index, None)
+                    self._relaunch_backoff_until.pop(index, None)
+                else:
+                    self._relaunch_failures[index] = fails + 1
+                    backoff = min(self._watchdog_interval * (2 ** (fails + 1)), self._relaunch_backoff_cap)
+                    self._relaunch_backoff_until[index] = now + backoff
+                    if fails + 1 >= self._max_relaunch_attempts:
+                        logger.error(
+                            f"Watchdog gave up on instance {index} after {fails + 1} failed relaunches; "
+                            "leaving it unhealthy so the liveness probe restarts the pod")
 
     async def _start_instance(self, instance: BrowserInstance) -> None:
         """Start a single browser instance."""
