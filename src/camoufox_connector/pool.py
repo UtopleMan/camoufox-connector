@@ -10,7 +10,10 @@ import asyncio
 import heapq
 import itertools
 import logging
+import os
 import re
+import signal
+import socket
 import sys
 import time
 import uuid
@@ -211,15 +214,14 @@ class BrowserPool:
                 if fails >= self._max_relaunch_attempts:
                     continue
 
-                self._restarting.add(index)
                 logger.warning(f"Watchdog relaunching dead browser instance {index} (attempt {fails + 1})")
                 try:
+                    # restart_instance owns the per-instance in-flight guard (self._restarting),
+                    # so it is not pre-set here -- doing so would make restart_instance bail on us.
                     ok = await self.restart_instance(index, rotate_proxy=True)
                 except Exception as e:
                     logger.error(f"Watchdog failed to relaunch instance {index}: {e}")
                     ok = False
-                finally:
-                    self._restarting.discard(index)
 
                 if ok:
                     self._relaunch_failures.pop(index, None)
@@ -263,6 +265,10 @@ class BrowserPool:
                     launcher_code,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    # Own session/process group: the launcher spawns the Node ws server that
+                    # actually holds the fixed port, so stop must kill the whole group or the
+                    # orphaned Node keeps the port and the next launch fails with EADDRINUSE.
+                    start_new_session=True,
                 )
 
             instance.started_at = time.time()
@@ -525,18 +531,73 @@ raise RuntimeError("Server process terminated unexpectedly")
             return
 
         try:
-            instance.process.terminate()
-            try:
-                await asyncio.wait_for(instance.process.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
-                logger.warning(f"Force killing browser instance {instance.index}")
-                instance.process.kill()
-                await instance.process.wait()
+            await self._terminate_process_tree(instance.process, instance.index)
         except Exception as e:
             logger.error(f"Error stopping browser instance {instance.index}: {e}")
 
         instance.is_healthy = False
         instance.ws_endpoint = None
+
+    @staticmethod
+    async def _terminate_process_tree(process, index: int) -> None:
+        """Signal the launcher's whole process group so the Node ws server dies too.
+
+        Terminating only the launcher orphans the Node child that holds the fixed port;
+        signalling the group (SIGTERM, then SIGKILL on timeout) tears the tree down so the
+        port is released before the next launch.
+        """
+        if process.returncode is not None:
+            return
+
+        try:
+            pgid = os.getpgid(process.pid)
+        except (ProcessLookupError, PermissionError):
+            pgid = None
+
+        def send(sig) -> None:
+            try:
+                if pgid is not None:
+                    os.killpg(pgid, sig)
+                else:
+                    process.send_signal(sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+        send(signal.SIGTERM)
+        try:
+            await asyncio.wait_for(process.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            logger.warning(f"Force killing browser instance {index} (process group)")
+            send(signal.SIGKILL)
+            await process.wait()
+
+    async def _wait_port_free(self, port: int, timeout: float = 10.0, host: str = "0.0.0.0") -> bool:
+        """Poll until ``port`` can be bound (the previous browser released it), or timeout.
+
+        Guards the fixed-port relaunch: starting a new browser while the old one still holds
+        the port fails with EADDRINUSE.
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self._port_is_free(port, host):
+                return True
+            await asyncio.sleep(0.25)
+        free = self._port_is_free(port, host)
+        if not free:
+            logger.warning(f"Port {port} still in use after {timeout}s; launching anyway")
+        return free
+
+    @staticmethod
+    def _port_is_free(port: int, host: str = "0.0.0.0") -> bool:
+        """True if ``port`` can be bound right now (no SO_REUSEADDR — mirror the ws server bind)."""
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.bind((host, port))
+            return True
+        except OSError:
+            return False
+        finally:
+            probe.close()
 
     async def get_next_endpoint(self) -> Optional[str]:
         """
@@ -851,6 +912,24 @@ raise RuntimeError("Server process terminated unexpectedly")
         if index < 0 or index >= len(self.instances):
             return False
 
+        # Serialize restarts of a given instance: the watchdog and the external /restart path
+        # both call here, and two concurrent starts on the same fixed port collide with
+        # EADDRINUSE. Whoever is second sees the in-flight flag and bails.
+        if index in self._restarting:
+            logger.info(f"Restart of instance {index} already in progress; skipping duplicate")
+            return False
+        self._restarting.add(index)
+        try:
+            return await self._restart_instance_locked(index, rotate_proxy, blacklist_proxy)
+        finally:
+            self._restarting.discard(index)
+
+    async def _restart_instance_locked(
+        self,
+        index: int,
+        rotate_proxy: bool,
+        blacklist_proxy: bool,
+    ) -> bool:
         instance = self.instances[index]
 
         # Any leases bound to this instance die with its browser; drop them and
@@ -870,6 +949,9 @@ raise RuntimeError("Server process terminated unexpectedly")
         instance.connections = 0
         instance.active_leases = 0
         instance.is_healthy = False
+
+        # Let the old browser fully release the fixed port before the new one binds it.
+        await self._wait_port_free(instance.port)
 
         try:
             await self._start_instance(instance)
