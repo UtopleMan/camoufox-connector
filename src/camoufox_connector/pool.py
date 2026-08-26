@@ -14,6 +14,7 @@ import re
 import sys
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -38,6 +39,9 @@ class BrowserInstance:
     last_health_check: Optional[float] = None
     proxy: Optional[str] = None
     active_leases: int = 0
+    # The child's drained stdout/stderr from the most recent failed launch, so the real
+    # cause (proxy refusal, camoufox import error) is inspectable instead of swallowed.
+    last_error_output: Optional[str] = None
 
     @property
     def uptime(self) -> float:
@@ -373,20 +377,28 @@ raise RuntimeError("Server process terminated unexpectedly")
 
         start_time = time.time()
 
+        # Retain the child's output as the scan drains it. The endpoint search below
+        # consumes every stdout/stderr line, so without this buffer the real launch
+        # error (proxy refusal, camoufox import failure) is read and discarded, leaving
+        # only the launcher's own "terminated unexpectedly" traceback to be logged.
+        captured: deque[str] = deque(maxlen=200)
+
+        def record(stream_name: str, raw: bytes) -> str:
+            text = raw.decode("utf-8", errors="replace").strip()
+            if text:
+                captured.append(f"[{stream_name}] {text}")
+            return text
+
         # Read from both stdout and stderr concurrently
         while time.time() - start_time < timeout:
             # Check if process died
             if instance.process.returncode is not None:
-                # Read remaining stderr for error info
-                if instance.process.stderr:
-                    try:
-                        remaining = await instance.process.stderr.read()
-                        error_text = remaining.decode("utf-8", errors="replace")
-                        if error_text:
-                            logger.error(f"Browser process exited with code {instance.process.returncode}")
-                            logger.error(f"Stderr: {error_text}")
-                    except Exception:
-                        pass
+                await self._drain_remaining(instance.process, record)
+                self._report_launch_failure(
+                    instance,
+                    f"Browser process exited with code {instance.process.returncode}",
+                    captured,
+                )
                 return None
 
             # Try to read from both streams
@@ -397,7 +409,7 @@ raise RuntimeError("Server process terminated unexpectedly")
                         timeout=0.5,
                     )
                     if line:
-                        text = line.decode("utf-8", errors="replace").strip()
+                        text = record("stdout", line)
                         # Always log in debug mode, or if it contains 'ws://'
                         if self.settings.debug or 'ws://' in text.lower():
                             logger.debug(f"[Browser {instance.index}] stdout: {text}")
@@ -420,7 +432,7 @@ raise RuntimeError("Server process terminated unexpectedly")
                         timeout=0.5,
                     )
                     if line:
-                        text = line.decode("utf-8", errors="replace").strip()
+                        text = record("stderr", line)
                         # Always log in debug mode, or if it contains 'ws://'
                         if self.settings.debug or 'ws://' in text.lower():
                             logger.debug(f"[Browser {instance.index}] stderr: {text}")
@@ -439,28 +451,41 @@ raise RuntimeError("Server process terminated unexpectedly")
             # Small sleep to avoid busy waiting
             await asyncio.sleep(0.1)
 
-        # Before giving up, try to read any remaining output for debugging
-        logger.error(f"Timeout waiting for browser {instance.index} endpoint after {timeout}s")
-
-        if instance.process.stdout:
-            try:
-                remaining = await asyncio.wait_for(instance.process.stdout.read(), timeout=1.0)
-                if remaining:
-                    output = remaining.decode("utf-8", errors="replace")
-                    logger.error(f"Remaining stdout from browser {instance.index}:\n{output}")
-            except Exception:
-                pass
-
-        if instance.process.stderr:
-            try:
-                remaining = await asyncio.wait_for(instance.process.stderr.read(), timeout=1.0)
-                if remaining:
-                    output = remaining.decode("utf-8", errors="replace")
-                    logger.error(f"Remaining stderr from browser {instance.index}:\n{output}")
-            except Exception:
-                pass
-
+        # Timed out: drain whatever is buffered so the captured tail is complete.
+        await self._drain_remaining(instance.process, record)
+        self._report_launch_failure(
+            instance,
+            f"Timeout waiting for browser {instance.index} endpoint after {timeout}s",
+            captured,
+        )
         return None
+
+    @staticmethod
+    async def _drain_remaining(process, record) -> None:
+        """Read any bytes still buffered on the child's streams into ``record``."""
+        for stream_name, stream in (("stdout", process.stdout), ("stderr", process.stderr)):
+            if stream is None:
+                continue
+            try:
+                remaining = await asyncio.wait_for(stream.read(), timeout=1.0)
+                record(stream_name, remaining)
+            except Exception:
+                pass
+
+    def _report_launch_failure(
+        self,
+        instance: BrowserInstance,
+        summary: str,
+        captured: deque[str],
+    ) -> None:
+        """Expose and log the drained child output for a failed launch."""
+        output = "\n".join(captured)
+        instance.last_error_output = output or None
+        logger.error(summary)
+        if output:
+            logger.error(
+                f"Browser {instance.index} launch output (last {len(captured)} line(s)):\n{output}"
+            )
 
     async def stop(self) -> None:
         """Stop all browser instances."""
