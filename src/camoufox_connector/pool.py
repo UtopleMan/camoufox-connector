@@ -125,6 +125,13 @@ class BrowserPool:
     _waiter_counter: itertools.count = field(default_factory=itertools.count)
     _lease_rr_index: int = 0
 
+    # Watchdog: relaunches an instance whose browser process has died. Nothing on the /next path
+    # otherwise revives a dead instance, so a crash permanently shrinks the pool until the container
+    # restarts — under concurrent load that cascades the whole pool to zero.
+    _watchdog_task: Optional[asyncio.Task] = None
+    _restarting: set[int] = field(default_factory=set)
+    _watchdog_interval: float = 5.0
+
     async def start(self) -> None:
         """Start all browser instances in the pool."""
         if self._running:
@@ -164,6 +171,33 @@ class BrowserPool:
 
         healthy = sum(1 for inst in self.instances if inst.is_healthy)
         logger.info(f"Browser pool started: {healthy}/{pool_size} healthy instances")
+
+        self._watchdog_task = asyncio.ensure_future(self._watchdog_loop())
+
+    async def _watchdog_loop(self) -> None:
+        """Relaunch any instance whose browser process has died.
+
+        health_check() only *marks* a dead instance unhealthy; no other path revives it, so a crash
+        would otherwise shrink the pool permanently. Rotating the proxy on relaunch also sheds any
+        rate-limit the dead instance had accumulated.
+        """
+        while self._running:
+            await asyncio.sleep(self._watchdog_interval)
+            for instance in list(self.instances):
+                index = instance.index
+                if index in self._restarting:
+                    continue
+                is_alive = instance.process is not None and instance.process.returncode is None
+                if is_alive and instance.is_healthy:
+                    continue
+                self._restarting.add(index)
+                logger.warning(f"Watchdog relaunching dead browser instance {index}")
+                try:
+                    await self.restart_instance(index, rotate_proxy=True)
+                except Exception as e:
+                    logger.error(f"Watchdog failed to relaunch instance {index}: {e}")
+                finally:
+                    self._restarting.discard(index)
 
     async def _start_instance(self, instance: BrowserInstance) -> None:
         """Start a single browser instance."""
@@ -405,6 +439,10 @@ raise RuntimeError("Server process terminated unexpectedly")
 
         logger.info("Stopping browser pool...")
         self._running = False
+
+        if self._watchdog_task is not None:
+            self._watchdog_task.cancel()
+            self._watchdog_task = None
 
         # Fail any queued acquirers and cancel pending preempt-reclaim tasks so
         # shutdown never hangs on an outstanding future.
